@@ -483,9 +483,13 @@ enum PMSet {
     static func saveSleepTimers() {
         let defaults = UserDefaults.standard
         guard defaults.object(forKey: "savedSleepB") == nil else { return }
-        let timers = sleepTimers()
+        var timers = sleepTimers()
+        // 读到 0/0 说明当前已经处于 lid-on 状态（sleep 被我们改成 0 了），
+        // 不能把 0 当成用户原值存下来，否则关闭合盖后会变成"永不休眠"
+        if timers.battery == 0 && timers.ac == 0 { timers.battery = 10 }
         defaults.set(timers.battery, forKey: "savedSleepB")
         defaults.set(timers.ac, forKey: "savedSleepC")
+        Log.write("保存原始睡眠计时：电池=\(timers.battery) 分钟 AC=\(timers.ac) 分钟")
     }
 
     static func restoredSleepCommands() -> [(profile: String, minutes: Int)] {
@@ -498,6 +502,8 @@ enum PMSet {
         if let ac = defaults.object(forKey: "savedSleepC") as? Int, ac > 0 {
             items.append(("-c", ac))
         }
+        // 兜底：两个值都丢了也要恢复一个合理的睡眠时长，不能留在"永不"
+        if items.isEmpty { items.append(("-b", 10)) }
         return items
     }
 
