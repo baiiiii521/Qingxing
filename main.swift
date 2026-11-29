@@ -61,6 +61,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshLidState()
         refreshPowerText()
         applyAll()
+
+        // 确保登录项已注册：这是防睡眠工具，重启后必须自己回来
+        let loginStatus = SMAppService.mainApp.status
+        if loginStatus == .notRegistered {
+            do {
+                try SMAppService.mainApp.register()
+                Log.write("登录项：未注册 → 已自动注册（status=\(SMAppService.mainApp.status.rawValue)）")
+            } catch {
+                Log.write("登录项：自动注册失败 \(error.localizedDescription)")
+            }
+        } else {
+            Log.write("登录项：status=\(loginStatus.rawValue)（1=已启用 2=待批准 3=未找到）")
+        }
+
         Log.write("—— 启动 v1.2.0 —— 电源=\(state.powerText) 合盖意图=\(state.wantLidOn) 合盖实际=\(state.lidOn) 免密=\(state.helperInstalled) 电池保护=\(state.batteryGuardOn)@\(state.batteryThreshold)%")
 
         // 周期自愈：每 10 秒核对一次真实状态，被系统重置就静默重放
