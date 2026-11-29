@@ -9,3 +9,6 @@ dist/
 *.swp
 .idea/
 .vscode/
+
+# 本地备份
+backup-*.app/

@@ -27,14 +27,23 @@ final class AppState: ObservableObject {
         didSet { persistTriggers(); settingsChanged() }
     }
 
+    /// 用户"想不想要"合盖继续工作。与 pmset 的实际状态分开存：
+    /// 电池保护、系统重置都不会改写这个意图，恢复后自动重放。
+    @Published var wantLidOn: Bool {
+        didSet { persist("wantLid", wantLidOn); settingsChanged() }
+    }
+
     // —— 实时状态（不持久化）——
     @Published var lidOn = false
     @Published var lidBusy = false
+    @Published var lidRepairCount = 0
+    @Published var lidNeedsAuth = false
     @Published var helperInstalled = false
     @Published var loginItemEnabled = false
     @Published var powerText = ""
     @Published var activeTriggerNames: [String] = []
     @Published var guardTripped = false
+    @Published var guardHint = ""
 
     private var loaded = false
     var onSettingsChange: (() -> Void)?
@@ -46,6 +55,15 @@ final class AppState: ObservableObject {
         powerScope = PowerScope(rawValue: defaults.integer(forKey: "powerScope")) ?? .always
         batteryGuardOn = defaults.object(forKey: "batteryGuardOn") == nil ? true : defaults.bool(forKey: "batteryGuardOn")
         batteryThreshold = defaults.object(forKey: "batteryThreshold") == nil ? 20 : defaults.integer(forKey: "batteryThreshold")
+        // 老版本没有 wantLid：有 savedSleep 记录说明历史上开过合盖模式，
+        // 即使此刻已被系统重置，也按"想开"迁移，避免升级瞬间丢掉用户意图
+        if defaults.object(forKey: "wantLid") == nil {
+            let hadLidSession = defaults.object(forKey: "savedSleepB") != nil
+                || defaults.object(forKey: "savedSleepC") != nil
+            wantLidOn = hadLidSession || PMSet.isLidDisabledNow()
+        } else {
+            wantLidOn = defaults.bool(forKey: "wantLid")
+        }
         if let data = defaults.data(forKey: "triggerApps"),
            let apps = try? JSONDecoder().decode([TriggerApp].self, from: data) {
             triggerApps = apps
@@ -109,11 +127,11 @@ struct SettingsView: View {
     private var modeSection: some View {
         Section {
             Toggle(isOn: Binding(
-                get: { state.lidOn },
+                get: { state.wantLidOn },
                 set: { _ in actions.toggleLid() }
             )) {
                 Label {
-                    Text("合盖继续工作")
+                    Text(state.wantLidOn && !state.lidOn ? "合盖继续工作（修复中…）" : "合盖继续工作")
                 } icon: {
                     Image(systemName: "laptopcomputer.and.iphone")
                         .foregroundStyle(.blue)
@@ -150,7 +168,7 @@ struct SettingsView: View {
         } header: {
             Label("模式", systemImage: "sparkles")
         } footer: {
-            Text("合盖继续工作：扣盖不休眠（\(state.helperInstalled ? "免密已启用" : "切换需要管理员密码")）\n关屏继续工作：屏幕可熄灭、任务不断\n屏幕常亮：不熄屏、不休眠")
+            Text("合盖继续工作：扣盖不休眠（\(state.helperInstalled ? "免密已启用" : "切换需要管理员密码")），全局生效、不受下方电源条件影响；每 10 秒自检一次，被系统重置会自动重放。\n关屏继续工作：屏幕可熄灭、任务不断\n屏幕常亮：不熄屏、不休眠\(state.lidRepairCount > 0 ? "\n已自动修复 \(state.lidRepairCount) 次" : "")")
         }
     }
 
@@ -166,9 +184,9 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
         } header: {
-            Label("生效条件（对以上模式）", systemImage: "bolt.fill")
+            Label("生效条件（对关屏/常亮/App 触发）", systemImage: "bolt.fill")
         } footer: {
-            Text("拔插电源时自动切换。合盖模式按 pmset 对应电源配置生效，修改条件后请重新开关一次合盖模式。")
+            Text("拔插电源时自动切换。只影响基于断言的三种模式；\n「合盖继续工作」是系统级开关，始终全局生效，不受这里影响。")
         }
     }
 
@@ -189,7 +207,7 @@ struct SettingsView: View {
         } header: {
             Label("电池保护", systemImage: "battery.25")
         } footer: {
-            Text("使用电池且电量低于阈值时，自动关闭所有防睡眠模式，防止合盖放包里耗尽电量、持续发热。启动时也会自检上次异常退出的残留设置并自动修复。")
+            Text("使用电池且电量低于阈值时，临时关闭所有防睡眠模式（连续 3 次采样确认，避免拔电瞬间误判），防止合盖放包里耗尽电量。\n插电或电量回升后会自动恢复你原来开启的模式——你的开关设置不会被改写。")
         }
     }
 

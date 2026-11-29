@@ -1,5 +1,5 @@
 //
-//  清醒 Qingxing v1.1.0 — macOS 菜单栏防睡眠小工具
+//  清醒 Qingxing v1.2.0 — macOS 菜单栏防睡眠小工具
 //
 //  功能：合盖/关屏/常亮三种模式 · 按电源条件生效 · App 触发 · 免密模式
 //        电池阈值保护 · 启动自检 · SwiftUI 设置面板
@@ -24,6 +24,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private var settingsWindow: NSWindow?
     private var batteryGuardTripped = false
+    /// 电池保护去抖：连续 N 次采样都低于阈值才触发，避免拔电瞬间的异常读数误判
+    private var guardLowStreak = 0
+    private let guardRequiredStreak = 3
+    private var guardLastSample = Date.distantPast
+    /// 周期自愈
+    private var reconcileTimer: Timer?
+    private var lastForcedReplay = Date.distantPast
 
     private lazy var panelActions = PanelActions(
         toggleLid: { [weak self] in self?.performLidToggle() },
@@ -54,6 +61,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshLidState()
         refreshPowerText()
         applyAll()
+        Log.write("—— 启动 v1.2.0 —— 电源=\(state.powerText) 合盖意图=\(state.wantLidOn) 合盖实际=\(state.lidOn) 免密=\(state.helperInstalled) 电池保护=\(state.batteryGuardOn)@\(state.batteryThreshold)%")
+
+        // 周期自愈：每 10 秒核对一次真实状态，被系统重置就静默重放
+        reconcileTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            self?.tick()
+        }
+        if let timer = reconcileTimer {
+            RunLoop.main.add(timer, forMode: .common)
+        }
+        // 立即校准一次（不等第一个 tick）
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.reconcile(forceLidReapply: true)
+        }
 
         // 监听 App 启动/退出，重新评估触发
         let center = NotificationCenter.default
@@ -86,20 +106,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         state.powerScope.active(onAC: power.onAC) && !batteryGuardTripped
     }
 
-    private func applyAll() {
+    /// 只负责断言类模式（关屏 / 常亮 / App 触发）
+    private func applyAssertions() {
         let active = scopeActive
         assertions.setSystemAwake(state.systemAwakeOn && active)
         assertions.setDisplayAwake(state.displayAwakeOn && active)
         triggers.reevaluate(triggers: state.triggerApps, allowed: active)
         state.activeTriggerNames = triggers.activeNames
         state.guardTripped = batteryGuardTripped
+    }
+
+    private func applyAll() {
+        applyAssertions()
         updateIcon()
+    }
+
+    /// 把"用户意图 × 生效条件 × 电池保护"落到实际系统状态（幂等）。
+    /// 合盖模式按用户意图全局生效，不跟随电源条件，并定期强制重放以对抗系统重置。
+    private func reconcile(forceLidReapply: Bool = false) {
+        guard !state.lidBusy else { return }
+        applyAssertions()
+
+        if state.wantLidOn && !batteryGuardTripped {
+            let stale = Date().timeIntervalSince(lastForcedReplay) > 1800
+            if forceLidReapply || !PMSet.isLidDisabledNow() || stale {
+                let wasOn = state.lidOn
+                lastForcedReplay = Date()
+                let ok = PMSet.ensureLidDisabled()
+                let now = PMSet.isLidDisabledNow()
+                if ok && now {
+                    if !wasOn { state.lidRepairCount += 1 }
+                    state.lidNeedsAuth = false
+                    Log.write("合盖自愈完成：pmset=\(now) 内核合盖策略=\(String(describing: PMSet.clamshellCausesSleep()))")
+                } else {
+                    state.lidNeedsAuth = true
+                    state.guardHint = "合盖模式被系统重置，需要管理员授权才能恢复"
+                    Log.write("合盖自愈失败：pmset=\(now) 免密=\(state.helperInstalled)")
+                }
+            }
+        }
+
+        refreshLidState()
+        updateIcon()
+    }
+
+    /// 每 10 秒：刷新电源、跑电池保护、对齐实际状态
+    private func tick() {
+        power.refresh()
+        refreshPowerText()
+        batteryGuardCheck()
+        reconcile()
     }
 
     private func powerChanged() {
         refreshPowerText()
-        batteryGuardCheck()
-        applyAll()
+        Log.write("电源变化：\(state.powerText) 生效条件=\(state.powerScope.label)")
+        batteryGuardCheck(forceSample: true)
+        reconcile()
     }
 
     private func refreshPowerText() {
@@ -115,15 +178,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func refreshLidState() {
         let lid = PMSet.lidSleepDisabled()
-        state.lidOn = lid.battery || lid.ac
+        let now = lid.battery || lid.ac
+        if now != state.lidOn {
+            Log.write("合盖实际状态：\(now ? "生效" : "未生效")（意图=\(state.wantLidOn)）")
+            state.lidOn = now
+        }
         updateIcon()
     }
 
     private func updateIcon() {
-        let active = state.lidOn || assertions.systemHeld || assertions.displayHeld || triggers.held
+        let lidActive = state.lidOn || (state.wantLidOn && !state.lidNeedsAuth)
+        let active = lidActive || assertions.systemHeld || assertions.displayHeld || triggers.held
         statusItem.button?.image = iconImage(active: active)
         var tips: [String] = []
         if state.lidOn { tips.append("合盖继续工作") }
+        else if state.wantLidOn { tips.append("合盖继续工作（修复中）") }
         if assertions.systemHeld { tips.append("关屏继续工作") }
         if assertions.displayHeld { tips.append("屏幕常亮") }
         if triggers.held { tips.append("App 触发（" + triggers.activeNames.joined(separator: "、") + "）") }
@@ -143,66 +212,108 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: 电池保护
 
-    private func batteryGuardCheck() {
+    /// 电池保护：只在电池供电且连续 3 次采样都低于阈值时才触发；
+    /// 触发只压运行时状态，绝不改写用户的开关意图，插电/回升后自动恢复。
+    private func batteryGuardCheck(forceSample: Bool = false) {
         guard state.batteryGuardOn, power.hasBattery, !power.onAC,
               let percent = power.batteryPercent else {
-            batteryGuardTripped = false
-            state.guardTripped = false
+            if batteryGuardTripped {
+                recoverFromGuard(reason: power.onAC ? "已接入电源" : "电池状态不可用")
+            }
+            guardLowStreak = 0
             return
         }
+
+        // 回升到阈值以上（留 5% 余量，避免在阈值边缘抖动）
+        if percent > state.batteryThreshold + 5 {
+            if batteryGuardTripped { recoverFromGuard(reason: "电量回升至 \(percent)%") }
+            guardLowStreak = 0
+            return
+        }
+
         guard percent <= state.batteryThreshold else {
-            batteryGuardTripped = false
-            state.guardTripped = false
+            guardLowStreak = 0
             return
         }
+
+        // 已经触发过就不再重复采样，避免日志被 "(4/3)(5/3)…" 刷屏
         guard !batteryGuardTripped else { return }
+
+        let now = Date()
+        if forceSample || now.timeIntervalSince(guardLastSample) >= 4 {
+            guardLastSample = now
+            guardLowStreak += 1
+            Log.write("电池保护采样：\(percent)% ≤ 阈值 \(state.batteryThreshold)%（\(guardLowStreak)/\(guardRequiredStreak)）")
+        }
+        guard guardLowStreak >= guardRequiredStreak, !batteryGuardTripped else { return }
+        triggerGuard(percent: percent)
+    }
+
+    private func triggerGuard(percent: Int) {
         batteryGuardTripped = true
         state.guardTripped = true
+        Log.write("⚠️ 电池保护触发：\(percent)%（连续 \(guardLowStreak) 次确认），临时关闭防睡眠，用户意图保留")
+        applyAssertions()
 
-        // 断言类模式直接关（无需权限）
-        if state.systemAwakeOn || state.displayAwakeOn {
-            state.systemAwakeOn = false
-            state.displayAwakeOn = false
-        }
-
-        // 合盖模式：免密则静默关闭；否则只能通知用户手动处理
-        var lidHandled = true
-        if state.lidOn {
+        var lidOK = true
+        if state.wantLidOn {
             let result = PMSet.setLidSleepDisabled(false, profile: "-a", interactive: false)
-            if result.ok {
-                refreshLidState()
-            } else {
-                lidHandled = false
-            }
+            lidOK = result.ok
+            Log.write("电池保护：关闭合盖模式 \(lidOK ? "成功" : "失败") \(result.message)")
         }
+        refreshLidState()
 
-        if lidHandled {
-            Notify.send("清醒 · 电池保护", body: "电量已低于 \(percent)%，已自动关闭所有防睡眠模式，恢复系统正常睡眠。")
+        if lidOK {
+            Notify.send("清醒 · 电池保护", body: "电量 \(percent)%，已临时关闭防睡眠并恢复系统睡眠。插电或电量回升后会自动恢复你原来的设置。")
         } else {
-            Notify.send("清醒 · 电池保护", body: "电量已低于 \(percent)%，已关闭免权限的防睡眠模式。\"合盖继续工作\"需要密码才能关闭——点击菜单栏 🌙 图标选择\"恢复 macOS 默认\"，或在设置中安装免密组件实现全自动保护。")
+            Notify.send("清醒 · 电池保护", body: "电量 \(percent)%，已关闭免权限模式；合盖模式需要管理员密码才能关闭，请点菜单处理。")
         }
-        applyAll()
+    }
+
+    private func recoverFromGuard(reason: String) {
+        batteryGuardTripped = false
+        state.guardTripped = false
+        guardLowStreak = 0
+        Log.write("电池保护解除：\(reason)")
+        applyAssertions()
+        if state.wantLidOn { reconcile(forceLidReapply: true) }
+        let restored = state.systemAwakeOn || state.displayAwakeOn || state.wantLidOn
+        Notify.send("清醒 · 已恢复", body: restored
+            ? "\(reason)，已恢复你之前开启的防睡眠模式。"
+            : "\(reason)，已恢复正常。")
     }
 
     // MARK: 启动自检
 
     private func startupSelfCheck() {
         let defaults = UserDefaults.standard
-        guard defaults.object(forKey: "savedSleepB") != nil || defaults.object(forKey: "savedSleepC") != nil else {
-            return
-        }
-        let lid = PMSet.lidSleepDisabled()
-        if lid.battery || lid.ac {
-            // 合盖模式还开着：保存的睡眠计时是将来关闭时恢复用的，属于正常
-            return
-        }
-        // 合盖已关但保存值还在 → 检查闲置睡眠是否仍被改成"永不"（异常退出残留）
         let savedB = defaults.object(forKey: "savedSleepB") as? Int ?? 0
         let savedC = defaults.object(forKey: "savedSleepC") as? Int ?? 0
+        guard savedB > 0 || savedC > 0 else { return }
+
+        // 用户想要合盖继续工作：把 pmset 重新拉回来（可能是上次退出/系统重置留下的缺口），
+        // 绝不能把"设置被系统清掉"误判成"异常退出残留"再关一遍。
+        if state.wantLidOn {
+            if !PMSet.isLidDisabledNow() {
+                Log.write("启动自检：意图为开但内核未生效，正在重放")
+                if PMSet.ensureLidDisabled() {
+                    state.lidRepairCount += 1
+                    Notify.send("清醒 · 启动自检", body: "检测到合盖设置被系统重置，已按你上次的选择自动恢复。")
+                } else {
+                    state.lidNeedsAuth = true
+                }
+            }
+            return
+        }
+
+        let lid = PMSet.lidSleepDisabled()
+        if lid.battery || lid.ac { return }
+        // 合盖已关但保存值还在 → 检查闲置睡眠是否仍被改成"永不"（异常退出残留）
         let current = PMSet.sleepTimers()
         if (current.battery == 0 && savedB > 0) || (current.ac == 0 && savedC > 0) {
             let result = PMSet.setLidSleepDisabled(false, profile: "-a", interactive: false)
             if result.ok {
+                Log.write("启动自检：清理异常退出残留的 sleep=0")
                 Notify.send("清醒 · 启动自检", body: "检测到上次异常退出的残留设置（闲置睡眠被改为\"永不\"），已自动恢复原值。")
             } else {
                 Notify.send("清醒 · 启动自检", body: "检测到残留设置：闲置睡眠计时仍为\"永不\"。请点击菜单栏图标选择\"恢复 macOS 默认\"修复（需要密码）。")
@@ -230,7 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         addItem(state.powerText, enabled: false)
 
         var active: [String] = []
-        if state.lidOn { active.append("合盖继续工作") }
+        if state.wantLidOn && state.lidOn { active.append("合盖继续工作") }
         if assertions.systemHeld { active.append("关屏继续工作") }
         if assertions.displayHeld { active.append("屏幕常亮") }
         if !state.activeTriggerNames.isEmpty {
@@ -242,19 +353,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             addItem("✅  保持清醒中：" + active.joined(separator: "、"), enabled: false)
         }
+        if state.wantLidOn && !state.lidOn {
+            addItem("⚠️  合盖模式未生效，正在自动修复…", enabled: false)
+        }
+        if state.lidRepairCount > 0 {
+            addItem("🛠️  已自动修复合盖设置 \(state.lidRepairCount) 次", enabled: false)
+        }
         if (state.systemAwakeOn || state.displayAwakeOn) && !scopeActive {
             addItem("⏸️  当前电源不满足生效条件（\(state.powerScope.label)），暂不生效", enabled: false)
         }
         if state.guardTripped {
-            addItem("🛡️  电池低于阈值，已自动恢复睡眠", enabled: false)
+            addItem("🛡️  电池低于阈值，已临时恢复睡眠（插电后自动恢复）", enabled: false)
         }
 
         menu.addItem(.separator())
 
         // —— 模式开关 ——
         let lidItem = addItem("🌙  合盖继续工作（扣盖不休眠）", action: #selector(toggleLid(_:)))
-        lidItem.state = state.lidOn ? .on : .off
-        lidItem.toolTip = "合上盖子（扣盖）后 Mac 继续运行，屏幕关闭、任务不断。\n\(state.helperInstalled ? "免密已启用，切换无需密码。" : "切换需要输入管理员密码（可在设置中安装免密组件）。")\n⚠️ 合盖运行时请注意散热；用电池时也会持续耗电。"
+        lidItem.state = state.wantLidOn ? .on : .off
+        lidItem.toolTip = "合上盖子（扣盖）后 Mac 继续运行，屏幕关闭、任务不断。\n\(state.helperInstalled ? "免密已启用，切换无需密码，被系统重置会自动重放。" : "切换需要输入管理员密码（可在设置中安装免密组件）。")\n全局生效，不随电源条件变化。\n⚠️ 合盖运行时请注意散热；用电池时也会持续耗电。"
 
         let systemItem = addItem("🌑  关屏继续工作（屏幕可熄、任务不断）", action: #selector(toggleSystemAwake(_:)))
         systemItem.state = state.systemAwakeOn ? .on : .off
@@ -392,25 +509,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func performLidToggle() {
         guard !state.lidBusy else { return }
         state.lidBusy = true
+        let turningOn = !state.wantLidOn
         // 授权弹窗不能在菜单追踪事件里同步执行，挪到下一个 runloop
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             defer { self.state.lidBusy = false }
-            let turningOn = !self.state.lidOn
-            // 关闭时始终清除全部配置（彻底恢复），开启时按生效条件对应配置
-            let profile = turningOn ? self.state.powerScope.pmsetProfile : "-a"
-            let result = PMSet.setLidSleepDisabled(turningOn, profile: profile)
+            let previousWanted = self.state.wantLidOn
+            if !turningOn {
+                // 先落下意图，避免自愈逻辑在关闭过程中把它又开回来
+                self.state.wantLidOn = false
+            }
+            // 始终用全局配置：macOS 26/27 不再可靠地保存分电源的 disablesleep
+            let result = PMSet.setLidSleepDisabled(turningOn, profile: "-a")
             if result.ok {
-                if result.usedGlobalFallback {
-                    self.showAlert("已退回全局设置",
-                                   informative: "当前 macOS 不支持按电源类型（插电/电池）分别设置合盖行为，已改为全局\(turningOn ? "开启" : "关闭")\"合盖继续工作\"。")
+                self.state.wantLidOn = turningOn
+                self.state.lidNeedsAuth = false
+                UserDefaults.standard.set(turningOn, forKey: "wantLid")
+                Log.write("用户切换合盖模式：\(turningOn ? "开" : "关") 成功")
+            } else {
+                self.state.wantLidOn = previousWanted
+                if !result.cancelled {
+                    self.showAlert("设置失败",
+                                   informative: "执行 pmset 失败：\(result.message)\n\n也可以在终端手动执行：\n/usr/bin/pmset -a disablesleep \(turningOn ? "1" : "0")")
                 }
-            } else if !result.cancelled {
-                self.showAlert("设置失败",
-                               informative: "执行 pmset 失败：\(result.message)\n\n也可以在终端手动执行：\n/usr/bin/pmset \(profile) disablesleep \(turningOn ? "1" : "0")")
             }
             self.refreshLidState()
-            self.applyAll()
+            self.reconcile(forceLidReapply: turningOn)
         }
     }
 
@@ -453,7 +577,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func restoreDefaults() {
         state.systemAwakeOn = false
         state.displayAwakeOn = false
+        state.wantLidOn = false
+        UserDefaults.standard.set(false, forKey: "wantLid")
         batteryGuardTripped = false
+        guardLowStreak = 0
+        lastForcedReplay = .distantPast
+        Log.write("用户执行「恢复 macOS 默认」")
         applyAll()
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
@@ -491,7 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func showAbout(_ sender: NSMenuItem) {
         let alert = NSAlert()
-        alert.messageText = "清醒 Qingxing v1.1.0"
+        alert.messageText = "清醒 Qingxing v1.2.0"
         alert.informativeText = """
         开源的 macOS 菜单栏防睡眠小工具（简体中文）。
 

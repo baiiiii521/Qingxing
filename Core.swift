@@ -8,6 +8,56 @@ import IOKit.pwr_mgt
 import IOKit.ps
 import UserNotifications
 
+// MARK: - 本地日志（出问题可复盘）
+
+enum Log {
+    static let path = NSHomeDirectory() + "/Library/Logs/Qingxing.log"
+    private static let maxBytes = 512 * 1024
+    private static let queue = DispatchQueue(label: "cn.local.qingxing.log")
+
+    private static let formatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
+
+    static func write(_ message: String) {
+        queue.async {
+            let line = "\(formatter.string(from: Date())) \(message)\n"
+            let url = URL(fileURLWithPath: path)
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: path) {
+                try? fm.createDirectory(atPath: NSHomeDirectory() + "/Library/Logs",
+                                        withIntermediateDirectories: true)
+                try? line.write(to: url, atomically: true, encoding: .utf8)
+                return
+            }
+            if let handle = try? FileHandle(forWritingTo: url) {
+                defer { try? handle.close() }
+                handle.seekToEndOfFile()
+                handle.write(Data(line.utf8))
+                if handle.offsetInFile > UInt64(maxBytes) {
+                    handle.synchronizeFile()
+                    trim()
+                }
+            }
+        }
+    }
+
+    /// 文件超过上限时保留后半段，避免日志无限增长
+    private static func trim() {
+        let url = URL(fileURLWithPath: path)
+        guard let data = try? Data(contentsOf: url), data.count > maxBytes else { return }
+        let keep = data.suffix(maxBytes / 2)
+        var text = String(decoding: keep, as: UTF8.self)
+        if let newline = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: newline)...])
+        }
+        try? text.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
 // MARK: - 生效条件
 
 enum PowerScope: Int, CaseIterable {
@@ -283,7 +333,7 @@ enum PMSet {
 
     /// 读取合盖睡眠开关的实际状态。
     /// 注意：macOS 26+ 的 `pmset -g custom` 不再列出 disablesleep，
-    /// 权威位置是 `pmset -g` 输出里的 SleepDisabled（live 值）；
+    /// 权威位置是 `pmset -g` 输出里的 SleepDisabled（当前配置的 live 值）；
     /// 旧系统若 custom 里区分了电源配置，则用它细化。
     static func lidSleepDisabled() -> (battery: Bool, ac: Bool) {
         var live = false
@@ -318,6 +368,78 @@ enum PMSet {
         return (battery, ac)
     }
 
+    /// 当前是否真的禁用了睡眠。
+    /// 优先读内核 IOPMrootDomain 的 SleepDisabled：macOS 26/27 上 pmset 的显示值
+    /// 会滞后于内核（曾出现 pmset=1 而内核=No，几分钟后合盖直接睡），内核才是权威。
+    static func isLidDisabledNow() -> Bool {
+        if let kernel = kernelSleepDisabled() { return kernel }
+        guard let text = run(["-g"]) else { return false }
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("SleepDisabled") { return line.contains("1") }
+        }
+        return false
+    }
+
+    /// 内核 IOPMrootDomain 的 SleepDisabled 实时值；读不到返回 nil。
+    static func kernelSleepDisabled() -> Bool? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg")
+        process.arguments = ["-r", "-c", "IOPMrootDomain", "-d", "1"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        do { try process.run() } catch { return nil }
+        process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.contains("\"SleepDisabled\"") {
+                return line.contains("Yes")
+            }
+        }
+        return nil
+    }
+
+    /// 内核 IOPMrootDomain 的合盖策略，仅用于诊断日志。
+    /// true 表示"合盖会导致睡眠"（即合盖唤醒没生效）。
+    static func clamshellCausesSleep() -> Bool? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/ioreg")
+        process.arguments = ["-r", "-c", "IOPMrootDomain", "-d", "1"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = Pipe()
+        do { try process.run() } catch { return nil }
+        process.waitUntilExit()
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.contains("AppleClamshellCausesSleep") {
+                return line.contains("Yes")
+            }
+        }
+        return nil
+    }
+
+    /// 幂等确保"合盖不休眠"处于生效状态（走免密组件，静默）。
+    /// 用于对抗 macOS 26/27 在电源切换或系统维护时静默重置 pmset 的行为。
+    @discardableResult
+    static func ensureLidDisabled() -> Bool {
+        if isLidDisabledNow() { return true }
+        if !PrivilegedHelper.isInstalled { PrivilegedHelper.refresh() }
+        guard PrivilegedHelper.isInstalled else {
+            Log.write("自愈失败：免密组件不可用，无法静默恢复 disablesleep")
+            return false
+        }
+        saveSleepTimers()
+        let ok = PrivilegedHelper.run(["lid-on", "a"])
+        Log.write(ok ? "自愈：检测到 disablesleep 被重置，已重新写入（-a）"
+                     : "自愈：重新写入 disablesleep 失败")
+        return ok
+    }
     /// 读取各电源配置当前的闲置睡眠时长（分钟）；未知返回 1（非 0 即可）
     static func sleepTimers() -> (battery: Int, ac: Int) {
         var battery = 1
@@ -369,10 +491,11 @@ enum PMSet {
     static func restoredSleepCommands() -> [(profile: String, minutes: Int)] {
         let defaults = UserDefaults.standard
         var items: [(String, Int)] = []
-        if let battery = defaults.object(forKey: "savedSleepB") as? Int {
+        // 0 表示"永不睡眠"，恢复成它没有意义且会让机器一直不睡，跳过
+        if let battery = defaults.object(forKey: "savedSleepB") as? Int, battery > 0 {
             items.append(("-b", battery))
         }
-        if let ac = defaults.object(forKey: "savedSleepC") as? Int {
+        if let ac = defaults.object(forKey: "savedSleepC") as? Int, ac > 0 {
             items.append(("-c", ac))
         }
         return items
@@ -391,21 +514,26 @@ enum PMSet {
     /// 因此开启时同步把对应配置的 sleep 计时改为 0，关闭时恢复原值。
     static func setLidSleepDisabled(_ disabled: Bool, profile: String, interactive: Bool = true) -> (ok: Bool, usedGlobalFallback: Bool, cancelled: Bool, message: String) {
         let shortProfile = String(profile.dropFirst()) // "-a" → "a"
+        Log.write("设置合盖睡眠：disabled=\(disabled) profile=\(profile) 免密=\(PrivilegedHelper.isInstalled) 交互=\(interactive)")
         // 优先走免密组件
         if PrivilegedHelper.isInstalled {
             if disabled {
                 saveSleepTimers()
                 if PrivilegedHelper.run(["lid-on", shortProfile]) {
+                    Log.write("合盖睡眠已禁用（\(profile)）")
                     return (true, false, false, "")
                 }
+                Log.write("免密 lid-on 失败，尝试交互授权")
             } else {
                 if PrivilegedHelper.run(["lid-off"]) {
                     for item in restoredSleepCommands() {
                         _ = PrivilegedHelper.run(["sleep-set", String(item.profile.dropFirst()), String(item.minutes)])
                     }
                     clearSavedSleepTimers()
+                    Log.write("合盖睡眠已恢复（lid-off + 恢复 sleep 计时）")
                     return (true, false, false, "")
                 }
+                Log.write("免密 lid-off 失败，尝试交互授权")
             }
             // 免密组件声称可用但执行失败 → 回落到交互路径重试
         }
